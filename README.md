@@ -1,6 +1,9 @@
 # Pixel-4-Drone
 A repository with all things relating to sensors, localisation, and control of drones with a Pixel 4 Phone.
 
+## Notices
+It has been a long time, but if I remember correctly, the GPU driver had problems working with the xvnc setup, probably because it was therefore not running in [Termux:X11](https://github.com/termux/termux-x11).
+
 ### Autoboot on power like Raspberry Pi
 In adb:
   ```adb reboot bootloader```
