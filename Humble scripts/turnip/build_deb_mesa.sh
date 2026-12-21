@@ -1,104 +1,104 @@
 #!/bin/bash
+set -e
 
-# Preparing
-. /etc/os-release; echo "${UBUNTU_CODENAME}"
+source /etc/os-release
 
-echo "
-deb http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME} main restricted universe multiverse
-deb-src http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME} main restricted universe multiverse
+# 1. Configure arm64 source repositories safely without overwriting sources.list
+HOST="ports.ubuntu.com"
+PATH_DIR="ubuntu-ports"
+echo "deb-src http://${HOST}/${PATH_DIR} ${UBUNTU_CODENAME} main restricted universe multiverse" > /etc/apt/sources.list.d/mesa-src.list
 
-deb http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-updates main restricted universe multiverse
-deb-src http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-updates main restricted universe multiverse
+apt-get update
+apt-get upgrade -y
+apt-get build-dep -y mesa
+apt-get remove -y meson
 
-deb http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-backports main restricted universe multiverse
-deb-src http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-backports main restricted universe multiverse
+# 2. Install build tools, dependencies, and newer Meson/Ninja via pip
+apt-get install -y make cmake git wget python3-pip vulkan-tools mesa-utils libunwind-dev \
+  zlib1g-dev libexpat1-dev libdrm-dev libx11-dev libx11-xcb-dev libxext-dev libxdamage-dev \
+  libxcb-glx0-dev libxcb-dri2-0-dev libxcb-dri3-dev libxcb-shm0-dev libxcb-present-dev \
+  libxshmfence-dev libxxf86vm-dev libxrandr-dev libwayland-dev wayland-protocols libwayland-egl-backend-dev
 
-deb http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-security main restricted universe multiverse
-deb-src http://ports.ubuntu.com/ubuntu-ports ${UBUNTU_CODENAME}-security main restricted universe multiverse
-" > /etc/apt/sources.list
+python3 -m pip install --upgrade --ignore-installed pip meson ninja
+rm -f /usr/local/bin/meson
+printf '#!/bin/sh\nexec python3 -m mesonbuild.mesonmain "$@"\n' > /usr/local/bin/meson
+chmod +x /usr/local/bin/meson
+hash -r
 
-#dpkg --add-architecture armhf
-apt update
-apt upgrade
-apt build-dep mesa 
-#apt install meson
-apt install python3-pip
-python3 -m pip install --upgrade pip
-python3 -m pip install meson
-apt install make cmake git wget vulkan-tools mesa-utils g++-arm-linux-gnueabihf g++-aarch64-linux-gnu
-#apt install zlib1g-dev:armhf libexpat1-dev:armhf libdrm-dev:armhf libx11-dev:armhf libx11-xcb-dev:armhf libxext-dev:armhf libxdamage-dev:armhf libxcb-glx0-dev:armhf libxcb-dri2-0-dev:armhf libxcb-dri3-dev:armhf libxcb-shm0-dev:armhf libxcb-present-dev:armhf libxshmfence-dev:armhf libxxf86vm-dev:armhf libxrandr-dev:armhf libwayland-dev:armhf wayland-protocols:armhf libwayland-egl-backend-dev:armhf 
-apt install zlib1g-dev:arm64 libexpat1-dev:arm64 libdrm-dev:arm64 libx11-dev:arm64 libx11-xcb-dev:arm64 libxext-dev:arm64 libxdamage-dev:arm64 libxcb-glx0-dev:arm64 libxcb-dri2-0-dev:arm64 libxcb-dri3-dev:arm64 libxcb-shm0-dev:arm64 libxcb-present-dev:arm64 libxshmfence-dev:arm64 libxxf86vm-dev:arm64 libxrandr-dev:arm64 libwayland-dev:arm64 wayland-protocols:arm64 libwayland-egl-backend-dev:arm64  
-cp /usr/include/libdrm/drm.h /usr/include/libdrm/drm_mode.h /usr/include/
+# 3. Build glslang >= 12.2 (required by modern Mesa on Ubuntu 22.04 Jammy)
+if [ ! -f /usr/local/bin/glslangValidator ]; then
+  rm -rf /tmp/glslang
+  git clone --depth 1 --branch 14.3.0 https://github.com /tmp/glslang
+  cmake -B /tmp/glslang/build -S /tmp/glslang -DCMAKE_BUILD_TYPE=Release -DENABLE_OPT=OFF -DCMAKE_INSTALL_PREFIX=/usr/local
+  cmake --build /tmp/glslang/build -j 2
+  cmake --install /tmp/glslang/build
+  rm -rf /tmp/glslang
+fi
 
-# Download mesa
-BUILD_PREFIX=~/Desktop
+# 4. Download Mesa
+BUILD_PREFIX=~/Documents
 MESA_PREFIX=${BUILD_PREFIX}/mesa-main
 
-wget --continue --directory-prefix ${BUILD_PREFIX} https://gitlab.freedesktop.org/mesa/mesa/-/archive/main/mesa-main.tar.gz
-tar -xf ${BUILD_PREFIX}/*.tar.gz --directory ${BUILD_PREFIX}
+mkdir -p "${BUILD_PREFIX}"
+wget --continue --directory-prefix "${BUILD_PREFIX}" https://gitlab.freedesktop.org/mesa/mesa/-/archive/main/mesa-main.tar.gz
+tar -xf "${BUILD_PREFIX}/mesa-main.tar.gz" --directory "${BUILD_PREFIX}"
 
-# Set env var
-
-MESA_VER=$(cat ${MESA_PREFIX}/VERSION)
+# Set version and output directory variables
+MESA_VER=$(cat "${MESA_PREFIX}/VERSION")
 DATE=$(date +"%F" | sed 's/-//g')
+PKG_VER="${MESA_VER}-${DATE}"
+MESA_64="${BUILD_PREFIX}/mesa-vulkan-kgsl_${PKG_VER}-${UBUNTU_CODENAME}_arm64"
 
-MESA_64=${BUILD_PREFIX}/mesa-vulkan-kgsl_${MESA_VER}-${DATE}-${UBUNTU_CODENAME}_arm64
-#MESA_32=${BUILD_PREFIX}/mesa-vulkan-kgsl_${MESA_VER}-${DATE}-${UBUNTU_CODENAME}_armhf
+# 5. Configure and compile Mesa (Turnip KGSL + Zink)
+cd "${MESA_PREFIX}"
+rm -rf build64/ "${MESA_64}"
 
-# Cross compile
+meson setup build64/ \
+  --prefix=/usr \
+  --libdir=lib/aarch64-linux-gnu \
+  -Dplatforms=x11 \
+  -Dgallium-drivers=freedreno,zink \
+  -Dvulkan-drivers=freedreno \
+  -Dfreedreno-kmds=kgsl,msm \
+  -Dbuildtype=release \
+  -Db_lto=false \
+  -Db_ndebug=true \
+  -Dglx=dri \
+  -Degl=enabled \
+  -Dgles1=enabled \
+  -Dgles2=enabled \
+  -Dopengl=true \
+  -Dglvnd=enabled \
+  -Dlibunwind=enabled \
+  -Dmicrosoft-clc=disabled \
+  -Dvalgrind=disabled
 
-echo "\
-[binaries]
-c = 'aarch64-linux-gnu-gcc'
-cpp = 'aarch64-linux-gnu-g++'
-ar = 'aarch64-linux-gnu-ar'
-strip = 'aarch64-linux-gnu-strip'
-pkgconfig = 'aarch64-linux-gnu-pkg-config'
+meson compile -C build64/ -j 1
+meson install -C build64/ --destdir "${MESA_64}"
 
-[host_machine]
-system = 'linux'
-cpu_family = 'arm'
-cpu = 'armv8'
-endian = 'little'
-" > ${MESA_PREFIX}/arm.txt
+# 6. Package into unified .deb with versioned Provides/Replaces/Conflicts
+cd "${BUILD_PREFIX}"
 
-# Build mesa 
-cd ${MESA_PREFIX}
+apt-get remove -y mesa-vulkan-drivers:arm64 || true
+apt-get download mesa-vulkan-drivers:arm64
+mkdir -p "${MESA_64}/DEBIAN"
+dpkg-deb -e mesa-vulkan-drivers_*_arm64.deb "${MESA_64}/DEBIAN/"
 
-#meson build --prefix $PREFIX -Dlibdir=$PREFIX/lib -D platforms=x11 -Dgallium-drivers=freedreno -Dfreedreno-kmds=kgsl,msm -D vulkan-drivers= -D dri3=enabled -D egl=enabled -D gles2=disabled -D glvnd=disabled -D glx=dri -D libunwind=disabled -D shared-glapi=enabled -Dshared-llvm=disabled -D microsoft-clc=disabled -D valgrind=disabled -D gles1=disabled
+sed -i "3s/.*/Version: ${PKG_VER}/" "${MESA_64}/DEBIAN/control"
 
-#meson build64/ --prefix /usr --libdir lib/aarch64-linux-gnu/ -D platforms=x11 -D gallium-drivers= -D vulkan-drivers=freedreno -D freedreno-kmds=kgsl -D buildtype=release -D glx=disabled -D egl=disabled -D gles1=disabled -D gles2=disabled -D gallium-xa=disabled -D opengl=false -D shared-glapi=disabled -D b_lto=true -D b_ndebug=true
-meson build64/ --prefix /usr --libdir lib/aarch64-linux-gnu/ -D platforms=x11 -D gallium-drivers=freedreno -D vulkan-drivers=freedreno -D freedreno-kmds=kgsl,msm -D buildtype=release -D dri3=enabled -D glx=dri -D egl=enabled -D gles1=enabled -D gles2=enabled -D gallium-xa=enabled -D opengl=enabled -D shared-glapi=enabled -D b_lto=true -D b_ndebug=true -D glvnd=enabled -D libunwind=enabled -Dshared-llvm=disabled -D microsoft-clc=disabled -D valgrind=disabled
-meson compile -C build64/
-meson install -C build64/ --destdir ${MESA_64}
+PKG_CONFLICTS="libegl-mesa0, libgl1-mesa-dri, libglx-mesa0, libgbm1"
+PKG_PROVIDES="libegl-mesa0 (= ${PKG_VER}), libgl1-mesa-dri (= ${PKG_VER}), libglx-mesa0 (= ${PKG_VER}), libgbm1 (= ${PKG_VER})"
 
-#meson build32/ --cross-file arm.txt --prefix /usr --libdir lib/arm-linux-gnueabihf/ -D platforms=x11 -D gallium-drivers= -D vulkan-drivers=freedreno -D freedreno-kmds=kgsl -D buildtype=release -D glx=disabled -D egl=disabled -D gles1=disabled -D gles2=disabled -D gallium-xa=disabled -D opengl=false -D shared-glapi=disabled -D b_lto=true -D b_ndebug=true
-#meson compile -C build32/
-#meson install -C build32/ --destdir ${MESA_32}
+sed -i "s/^Provides: .*/&, ${PKG_PROVIDES}/" "${MESA_64}/DEBIAN/control"
+printf "Replaces: %s\nConflicts: %s\n" \
+  "$PKG_CONFLICTS" "$PKG_CONFLICTS" \
+  >> "${MESA_64}/DEBIAN/control"
 
-# Build deb64
-cd ${BUILD_PREFIX}
+rm -f mesa-vulkan-drivers_*_arm64.deb
+rm -f "${MESA_64}/DEBIAN/md5sums" "${MESA_64}/DEBIAN/triggers"
+rm -rf "${MESA_64}/usr/share/drirc.d"
 
-apt remove -y mesa-vulkan-drivers:arm64
-apt download mesa-vulkan-drivers:arm64
-dpkg-deb -e mesa-vulkan-drivers_*_arm64.deb ${MESA_64}/DEBIAN/
-sed -ie "3s/.*/Version: ${MESA_VER}-${DATE}/g" ${MESA_64}/DEBIAN/control
-#rm mesa-vulkan-drivers_*_arm64.deb
-rm ${MESA_64}/DEBIAN/md5sums ${MESA_64}/DEBIAN/triggers
-rm -rf ${MESA_64}/usr/share/drirc.d
-dpkg-deb --build --root-owner-group ${MESA_64}
-
-# Build deb32
-#cd ${BUILD_PREFIX}
-
-#apt remove -y mesa-vulkan-drivers:armhf
-#apt download mesa-vulkan-drivers:armhf
-#dpkg-deb -e mesa-vulkan-drivers_*_armhf.deb ${MESA_32}/DEBIAN/
-#sed -ie "3s/.*/Version: ${MESA_VER}-${DATE}/g" ${MESA_32}/DEBIAN/control
-#rm mesa-vulkan-drivers_*_armhf.deb
-#rm ${MESA_32}/DEBIAN/md5sums ${MESA_32}/DEBIAN/triggers
-#rm -rf ${MESA_32}/usr/share/drirc.d
-#dpkg-deb --build --root-owner-group ${MESA_32}
-
-
-dpkg -i mesa-vulkan-kgsl_*_arm64.deb
+dpkg-deb --build --root-owner-group "${MESA_64}"
+dpkg -i "${MESA_64}.deb"
+dpkg --configure -a
+apt-mark hold mesa-vulkan-drivers
